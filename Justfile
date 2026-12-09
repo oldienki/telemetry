@@ -81,20 +81,57 @@ VERSION := `grep -m1 '^version' Cargo.toml | cut -d'"' -f2`
 docker-build *ARGS:
     docker build -t {{IMAGE}}:latest {{ARGS}} .
 
-# Build and push the image to Docker Hub (tags: latest + package version).
+# Build and push the image to a registry (tags: latest + package version).
 docker-publish-fn *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    just docker-build {{ARGS}}
+    DRY=false
+    BUILD_ARGS=()
+    for arg in {{ARGS}}; do
+        if [[ "$arg" == "--dry-run" ]]; then
+            DRY=true
+        else
+            BUILD_ARGS+=("$arg")
+        fi
+    done
+    just docker-build "${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}"
     docker tag {{IMAGE}}:latest {{IMAGE}}:{{VERSION}}
-    git-docker-publish {{IMAGE}}:latest
-    git-docker-publish {{IMAGE}}:{{VERSION}}
+    if $DRY; then
+        echo "== dry run: would push {{IMAGE}}:latest and {{IMAGE}}:{{VERSION}} =="
+    else
+        git-docker-publish {{IMAGE}}:latest
+        git-docker-publish {{IMAGE}}:{{VERSION}}
+    fi
 
 # Publish to GHCR.
-publish-ghcr:
-    IMAGE=ghcr.io/oldienki/light-telemetry just docker-publish-fn
+publish-ghcr *ARGS:
+    IMAGE=ghcr.io/oldienki/light-telemetry just docker-publish-fn {{ARGS}}
 
 # Publish to Docker Hub.
-publish-docker:
-    IMAGE=docker.io/oldienki/light-telemetry just docker-publish-fn
+publish-docker *ARGS:
+    IMAGE=docker.io/oldienki/light-telemetry just docker-publish-fn {{ARGS}}
+
+# Publish all targets (Rust, Python, Go, GHCR, Docker Hub). Supports --dry-run.
+publish-all *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    DRY_ARGS=()
+    GO_ARGS=("push")
+    for arg in {{ARGS}}; do
+        case "$arg" in
+            --dry-run)
+                DRY_ARGS=("--dry-run")
+                GO_ARGS=("push" "--dry-run")
+                ;;
+            *)
+                echo "unknown argument: $arg (supported: --dry-run)" >&2
+                exit 2
+                ;;
+        esac
+    done
+    just publish-rust "${DRY_ARGS[@]+"${DRY_ARGS[@]}"}"
+    just publish-python "${DRY_ARGS[@]+"${DRY_ARGS[@]}"}"
+    just publish-go "${GO_ARGS[@]}"
+    just publish-ghcr "${DRY_ARGS[@]+"${DRY_ARGS[@]}"}"
+    #just publish-docker "${DRY_ARGS[@]+"${DRY_ARGS[@]}"}"
 
