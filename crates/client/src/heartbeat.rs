@@ -1,5 +1,5 @@
-//! Heartbeat watcher: listens for server `{"type":"hb","srv_ts":…}` datagrams
-//! and flips the shared `degraded` flag when they stop arriving.
+//! Heartbeat watcher: listens for server `{"type":"hb","srv_ts":…}` datagrams,
+//! tracks live reachability (`alive`), and flips `degraded` when heartbeats stop.
 
 use crate::serialize::{encode, now_micros, TelemetryPacket};
 use serde::Deserialize;
@@ -29,9 +29,23 @@ struct Heartbeat {
     srv_ts: u64,
 }
 
+fn send_session_probe(socket: &UdpSocket, server_addr: SocketAddr, probe: &ProbeSpec) {
+    let packet = TelemetryPacket {
+        topic: SESSION_TOPIC.to_string(),
+        id: probe.host_id.clone(),
+        class: probe.host_class.clone(),
+        ts: now_micros(),
+        payload: Value::Null,
+    };
+    if let Ok((bytes, _)) = encode(&packet, probe.use_msgpack) {
+        let _ = socket.send_to(&bytes, server_addr);
+    }
+}
+
 /// Spawn the watcher thread on `socket`. `server_addr` filters heartbeats to
 /// datagrams from the ingest server only. `timeout` is the liveness window:
-/// a gap longer than `timeout` marks the client degraded.
+/// `alive` starts `false`, flips `true` once `"hb"` arrives, and flips back to
+/// `false` (and `degraded` to `true`) when a gap exceeds `timeout`.
 ///
 /// Watches are best-effort: the thread exits silently on socket errors.
 pub(crate) fn spawn_watcher(
@@ -39,6 +53,7 @@ pub(crate) fn spawn_watcher(
     server_addr: SocketAddr,
     timeout: Duration,
     degraded: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     probe: ProbeSpec,
 ) -> JoinHandle<()> {
@@ -54,7 +69,10 @@ pub(crate) fn spawn_watcher(
             return;
         }
         let mut last_hb: Option<Instant> = None;
-        let mut last_probe: Option<Instant> = None;
+        // Send an initial `_session` keepalive probe immediately so an already-
+        // running server can answer with heartbeats before the first window.
+        send_session_probe(&socket, server_addr, &probe);
+        let mut last_probe: Option<Instant> = Some(Instant::now());
         let mut buf = [0u8; 2048];
         while !stop.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buf) {
@@ -72,31 +90,23 @@ pub(crate) fn spawn_watcher(
                         || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(_) => break,
             }
-            // Degrade only after the watcher had a chance to see at least one
-            // heartbeat OR the first full timeout window elapsed.
-            let stale = match last_hb {
-                Some(t) => t.elapsed() > timeout,
-                None => {
-                    // No heartbeat yet: stay healthy through the first window.
-                    false
+            // Degrade only after at least one heartbeat has been seen; `alive`
+            // remains `false` until the first valid heartbeat arrives.
+            let (is_alive, stale) = match last_hb {
+                Some(t) => {
+                    let expired = t.elapsed() > timeout;
+                    (!expired, expired)
                 }
+                None => (false, false),
             };
+            alive.store(is_alive, Ordering::Relaxed);
             degraded.store(stale, Ordering::Relaxed);
-            // While degraded, send one `_session` keepalive probe per
-            // `timeout` window. The probe refreshes the server session so
-            // heartbeats — and normal emission — can resume on their own.
-            if stale {
+            // While unreachable (`!is_alive`), send one `_session` keepalive
+            // probe per `timeout` window so startup discovery and self-healing
+            // recovery happen automatically.
+            if !is_alive {
                 if last_probe.is_none_or(|t| t.elapsed() >= timeout) {
-                    let packet = TelemetryPacket {
-                        topic: SESSION_TOPIC.to_string(),
-                        id: probe.host_id.clone(),
-                        class: probe.host_class.clone(),
-                        ts: now_micros(),
-                        payload: Value::Null,
-                    };
-                    if let Ok((bytes, _)) = encode(&packet, probe.use_msgpack) {
-                        let _ = socket.send_to(&bytes, server_addr);
-                    }
+                    send_session_probe(&socket, server_addr, &probe);
                     last_probe = Some(Instant::now());
                 }
             } else {
@@ -118,6 +128,13 @@ mod tests {
         }
     }
 
+    fn drain_socket(server: &UdpSocket) {
+        server.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 2048];
+        while server.recv_from(&mut buf).is_ok() {}
+        server.set_nonblocking(false).unwrap();
+    }
+
     #[test]
     fn watcher_sets_degraded_when_heartbeats_stop() {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -126,17 +143,20 @@ mod tests {
         let client_addr = client_sock.local_addr().unwrap();
 
         let degraded = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = spawn_watcher(
             Arc::clone(&client_sock),
             server_addr,
             Duration::from_millis(150),
             Arc::clone(&degraded),
+            Arc::clone(&alive),
             Arc::clone(&stop),
             probe_spec(),
         );
+        assert!(!alive.load(Ordering::Relaxed));
 
-        // Send a few heartbeats → stays healthy.
+        // Send a few heartbeats → alive = true, degraded = false.
         for _ in 0..3 {
             server
                 .send_to(br#"{"type":"hb","srv_ts":1}"#, client_addr)
@@ -145,10 +165,12 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(50));
         assert!(!degraded.load(Ordering::Relaxed));
+        assert!(alive.load(Ordering::Relaxed));
 
-        // Silence > timeout → degraded.
+        // Silence > timeout → degraded = true, alive = false.
         std::thread::sleep(Duration::from_millis(500));
         assert!(degraded.load(Ordering::Relaxed));
+        assert!(!alive.load(Ordering::Relaxed));
 
         // Heartbeats resume → recovers. Assert inside the window: sleeping
         // past 150 ms would legitimately re-degrade the client.
@@ -160,6 +182,7 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(60));
         assert!(!degraded.load(Ordering::Relaxed));
+        assert!(alive.load(Ordering::Relaxed));
 
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
@@ -169,24 +192,75 @@ mod tests {
     fn watcher_ignores_non_heartbeat_datagrams() {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         let server_addr = server.local_addr().unwrap();
+        let foreign = UdpSocket::bind("127.0.0.1:0").unwrap();
         let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         let client_addr = client_sock.local_addr().unwrap();
 
         let degraded = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = spawn_watcher(
             Arc::clone(&client_sock),
             server_addr,
             Duration::from_millis(150),
             Arc::clone(&degraded),
+            Arc::clone(&alive),
             Arc::clone(&stop),
             probe_spec(),
         );
 
-        // Noise that is not a heartbeat must not refresh liveness.
+        // Noise and heartbeats from a different address must not refresh liveness.
         server.send_to(b"random junk", client_addr).unwrap();
+        foreign
+            .send_to(br#"{"type":"hb","srv_ts":1}"#, client_addr)
+            .unwrap();
         std::thread::sleep(Duration::from_millis(500));
-        assert!(!degraded.load(Ordering::Relaxed)); // never saw a real hb → stays false
+        assert!(!degraded.load(Ordering::Relaxed)); // never saw a valid hb → stays false
+        assert!(!alive.load(Ordering::Relaxed));
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn watcher_sends_initial_session_probe_and_flips_alive_on_heartbeat() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+
+        let degraded = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_watcher(
+            Arc::clone(&client_sock),
+            server_addr,
+            Duration::from_millis(300),
+            Arc::clone(&degraded),
+            Arc::clone(&alive),
+            Arc::clone(&stop),
+            probe_spec(),
+        );
+        assert!(!alive.load(Ordering::Relaxed));
+
+        // Initial probe should arrive immediately without waiting for timeout.
+        let mut buf = [0u8; 2048];
+        let (n, from) = server.recv_from(&mut buf).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(v["topic"], "_session");
+        assert!(!alive.load(Ordering::Relaxed));
+
+        server
+            .send_to(br#"{"type":"hb","srv_ts":1}"#, from)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !alive.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "client never became alive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!degraded.load(Ordering::Relaxed));
 
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
@@ -204,6 +278,7 @@ mod tests {
             .send_to(br#"{"type":"hb","srv_ts":1}"#, client_addr)
             .unwrap();
         std::thread::sleep(Duration::from_millis(40));
+        drain_socket(server);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms * 6);
         while !degraded.load(Ordering::Relaxed) {
             assert!(Instant::now() < deadline, "client never degraded");
@@ -222,12 +297,14 @@ mod tests {
         let client_addr = client_sock.local_addr().unwrap();
 
         let degraded = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = spawn_watcher(
             Arc::clone(&client_sock),
             server_addr,
             Duration::from_millis(150),
             Arc::clone(&degraded),
+            Arc::clone(&alive),
             Arc::clone(&stop),
             probe_spec(),
         );
@@ -260,17 +337,22 @@ mod tests {
         let client_addr = client_sock.local_addr().unwrap();
 
         let degraded = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = spawn_watcher(
             Arc::clone(&client_sock),
             server_addr,
             Duration::from_millis(150),
             Arc::clone(&degraded),
+            Arc::clone(&alive),
             Arc::clone(&stop),
             probe_spec(),
         );
 
         drive_degraded(&server, client_addr, &degraded, 150);
+        server
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
 
         // Over ~2.5 timeout windows of continued silence the server should
         // see at most 3 probes (one per window), never a flood.
@@ -308,12 +390,14 @@ mod tests {
         let client_addr = client_sock.local_addr().unwrap();
 
         let degraded = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = spawn_watcher(
             Arc::clone(&client_sock),
             server_addr,
             Duration::from_millis(150),
             Arc::clone(&degraded),
+            Arc::clone(&alive),
             Arc::clone(&stop),
             probe_spec(),
         );
@@ -329,7 +413,7 @@ mod tests {
             .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(1);
-        while degraded.load(Ordering::Relaxed) {
+        while degraded.load(Ordering::Relaxed) || !alive.load(Ordering::Relaxed) {
             assert!(Instant::now() < deadline, "client never recovered");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -349,12 +433,14 @@ mod tests {
         let client_addr = client_sock.local_addr().unwrap();
 
         let degraded = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = spawn_watcher(
             Arc::clone(&client_sock),
             server_addr,
             Duration::from_millis(150),
             Arc::clone(&degraded),
+            Arc::clone(&alive),
             Arc::clone(&stop),
             ProbeSpec {
                 host_id: "h".into(),

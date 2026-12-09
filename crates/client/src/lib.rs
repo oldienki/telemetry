@@ -129,6 +129,7 @@ pub struct TelemetryClient {
     sender: sender::UdpSender,
     config: TelemetryConfig,
     degraded: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     stats: ClientStats,
     stop: Arc<AtomicBool>,
     watcher: Option<std::thread::JoinHandle<()>>,
@@ -139,6 +140,7 @@ impl TelemetryClient {
     pub fn new(config: TelemetryConfig) -> std::io::Result<Self> {
         let sender = sender::UdpSender::bind(config.server_addr)?;
         let degraded = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(config.heartbeat_timeout.is_none()));
         let stop = Arc::new(AtomicBool::new(false));
         let watcher = config.heartbeat_timeout.map(|timeout| {
             heartbeat::spawn_watcher(
@@ -146,6 +148,7 @@ impl TelemetryClient {
                 config.server_addr,
                 timeout,
                 Arc::clone(&degraded),
+                Arc::clone(&alive),
                 Arc::clone(&stop),
                 heartbeat::ProbeSpec {
                     host_id: config.host_id.clone(),
@@ -158,6 +161,7 @@ impl TelemetryClient {
             sender,
             config,
             degraded,
+            alive,
             stats: ClientStats::default(),
             stop,
             watcher,
@@ -169,10 +173,20 @@ impl TelemetryClient {
         self.degraded.load(Ordering::Relaxed)
     }
 
-    /// Emit one event. Drops silently when degraded; never retries.
+    /// Whether the telemetry server is currently known to be reachable.
+    ///
+    /// When `heartbeat_timeout` is `Some`, starts `false` until a server
+    /// heartbeat arrives, remains `true` while heartbeats stay within
+    /// `heartbeat_timeout`, and flips to `false` on timeout. When
+    /// `heartbeat_timeout` is `None`, always returns `true`.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    /// Emit one event. Drops silently when degraded or unreachable; never retries.
     pub fn emit(&self, topic: &str, payload: serde_json::Value) {
         // Drop-before-serialize fast path.
-        if self.is_degraded() {
+        if self.is_degraded() || !self.is_alive() {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -338,6 +352,76 @@ mod tests {
         }
         assert_eq!(cfg.server_addr, "127.0.0.1:9876".parse().unwrap());
         assert_eq!(cfg.heartbeat_timeout, Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn client_is_alive_tracks_server_heartbeats_and_no_watcher_stays_alive() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let no_watcher = TelemetryClient::new(test_config(server_addr)).unwrap();
+        assert!(no_watcher.is_alive());
+
+        let cfg = TelemetryConfig::new(server_addr, "h", "c")
+            .with_heartbeat_timeout(Some(Duration::from_millis(150)));
+        let client = TelemetryClient::new(cfg).unwrap();
+        assert!(!client.is_alive());
+
+        // Watcher sends startup `_session` probe; reply with heartbeat.
+        let mut buf = [0u8; 2048];
+        let (n, from) = server.recv_from(&mut buf).unwrap();
+        let probe: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(probe["topic"], "_session");
+
+        server
+            .send_to(br#"{"type":"hb","srv_ts":1}"#, from)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !client.is_alive() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Emits work while alive.
+        client.emit("t", json!({"ok": true}));
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let mut got_event = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok((n, _)) = server.recv_from(&mut buf) {
+                let v: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
+                if v["topic"] == "t" {
+                    got_event = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_event);
+
+        // Silence past timeout flips is_alive() back to false and drops emits.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!client.is_alive());
+        assert!(client.is_degraded());
+        let encoded_before = client.stats().encoded.load(Ordering::Relaxed);
+        client.emit("t", json!({"dropped": true}));
+        assert_eq!(
+            client.stats().encoded.load(Ordering::Relaxed),
+            encoded_before
+        );
+    }
+
+    #[test]
+    fn emit_drops_before_serialization_while_not_alive() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cfg = TelemetryConfig::new(server.local_addr().unwrap(), "h", "c")
+            .with_heartbeat_timeout(Some(Duration::from_secs(5)));
+        let client = TelemetryClient::new(cfg).unwrap();
+        assert!(!client.is_alive());
+        client.emit("t", json!({"skipped": 1}));
+        assert_eq!(client.stats().encoded.load(Ordering::Relaxed), 0);
+        assert_eq!(client.stats().dropped.load(Ordering::Relaxed), 1);
     }
 
     #[test]
