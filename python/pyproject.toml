@@ -1,11 +1,11 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.24.1"]
 build-backend = "hatchling.build"
 
 [project]
 name = "light-telemetry"
 version = "0.1.3"
-description = "UDP fire-and-forget telemetry client for LightTelemetry"
+description = "UDP fire-and-forget telemetry client and ingest server for LightTelemetry"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 requires-python = ">=3.11"
@@ -22,11 +22,18 @@ classifiers = [
 ]
 dependencies = ["msgpack>=1.0"]
 
+[project.optional-dependencies]
+server = ["aiohttp>=3.9"]
+
+[project.scripts]
+light-telemetry = "light_telemetry.server.cli:main"
+
 [project.urls]
 Repository = "https://github.com/oldienki/telemetry"
 
 [dependency-groups]
 dev = [
+    "aiohttp>=3.9",
     "pytest>=8",
     "jsonschema>=4",
     "types-jsonschema>=4",
@@ -36,6 +43,9 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["light_telemetry"]
+
+[tool.hatch.build.targets.wheel.shared-scripts]
+"light-telemetry.sh" = "light-telemetry.sh"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
