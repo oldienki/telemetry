@@ -94,19 +94,22 @@ def test_watcher_marks_degraded_when_heartbeats_stop() -> None:
     server_addr = server.getsockname()
     client = TelemetryClient(server_addr, "h", "c", heartbeat_timeout=0.15).start()
     try:
+        assert not client.is_alive()
         client_addr = client.local_addr
         hb = json.dumps({"type": "hb", "srv_ts": 1}).encode()
 
-        # Heartbeats → stays healthy.
+        # Heartbeats → alive = True, degraded = False.
         for _ in range(4):
             server.sendto(hb, client_addr)
             time.sleep(0.04)
         time.sleep(0.08)
         assert not client.degraded
+        assert client.is_alive()
 
-        # Silence → degraded.
+        # Silence → degraded = True, alive = False.
         time.sleep(0.4)
         assert client.degraded
+        assert not client.is_alive()
 
         # Resume inside the window → recovers.
         for _ in range(3):
@@ -114,21 +117,39 @@ def test_watcher_marks_degraded_when_heartbeats_stop() -> None:
             time.sleep(0.04)
         time.sleep(0.06)
         assert not client.degraded
+        assert client.is_alive()
     finally:
         client.stop()
 
 
 def test_watcher_ignores_non_heartbeat_datagrams() -> None:
     server = _server()
+    foreign = _server()
     client = TelemetryClient(
         server.getsockname(), "h", "c", heartbeat_timeout=0.15
     ).start()
     try:
         server.sendto(b"random junk", client.local_addr)
+        foreign.sendto(
+            json.dumps({"type": "hb", "srv_ts": 1}).encode(), client.local_addr
+        )
         time.sleep(0.3)
-        assert not client.degraded  # never saw a real hb
+        assert not client.degraded  # never saw a real hb from server
+        assert not client.is_alive()
     finally:
+        foreign.close()
         client.stop()
+
+
+def _drain_socket(sock: socket.socket) -> None:
+    sock.settimeout(0.02)
+    try:
+        while True:
+            sock.recvfrom(65535)
+    except TimeoutError:
+        pass
+    finally:
+        sock.settimeout(None)
 
 
 def _drive_degraded(
@@ -137,6 +158,8 @@ def _drive_degraded(
     """One heartbeat, then silence until the client reports degraded."""
     hb = json.dumps({"type": "hb", "srv_ts": 1}).encode()
     server.sendto(hb, client.local_addr)
+    time.sleep(0.04)
+    _drain_socket(server)
     deadline = time.monotonic() + timeout_s * 6
     while not client.degraded:
         assert time.monotonic() < deadline, "client never degraded"
@@ -170,12 +193,7 @@ def test_probes_are_rate_limited_to_one_per_timeout() -> None:
         _drive_degraded(server, client, 0.15)
         # Drain probes emitted while degrading, then count fresh probes:
         # ~2.5 timeout windows of silence → at most 3 probes.
-        server.settimeout(0.02)
-        try:
-            while True:
-                server.recvfrom(65535)
-        except TimeoutError:
-            pass
+        _drain_socket(server)
         count = 0
         server.settimeout(0.08)
         end = time.monotonic() + 0.38
@@ -203,7 +221,7 @@ def test_heartbeat_reply_to_probe_recovers_client() -> None:
         hb = json.dumps({"type": "hb", "srv_ts": 2}).encode()
         server.sendto(hb, from_addr)
         deadline = time.monotonic() + 1.0
-        while client.degraded:
+        while client.degraded or not client.is_alive():
             assert time.monotonic() < deadline, "client never recovered"
             time.sleep(0.02)
     finally:
@@ -221,6 +239,69 @@ def test_msgpack_probe_decodes() -> None:
         assert data[0:1] != b"{"
         assert msgpack.unpackb(data)["topic"] == "_session"
     finally:
+        client.stop()
+
+
+def test_client_is_alive_tracks_server_heartbeats_and_no_watcher_stays_alive() -> None:
+    server = _server()
+    no_watcher = _client(server)
+    try:
+        assert no_watcher.is_alive()
+    finally:
+        no_watcher.stop()
+
+    client = TelemetryClient(
+        server.getsockname(), "h", "c", heartbeat_timeout=0.15
+    ).start()
+    try:
+        assert not client.is_alive()
+
+        # Watcher sends startup `_session` probe; reply with heartbeat.
+        data, from_addr = _recv(server)
+        probe = json.loads(data)
+        assert probe["topic"] == "_session"
+
+        server.sendto(json.dumps({"type": "hb", "srv_ts": 1}).encode(), from_addr)
+        deadline = time.monotonic() + 1.0
+        while not client.is_alive():
+            assert time.monotonic() < deadline, "client never became alive"
+            time.sleep(0.01)
+
+        # Emits work while alive.
+        client.emit("t", {"ok": True})
+        deadline = time.monotonic() + 1.0
+        got_event = False
+        while time.monotonic() < deadline:
+            try:
+                data, _ = _recv(server, timeout=0.1)
+            except TimeoutError:
+                continue
+            if json.loads(data)["topic"] == "t":
+                got_event = True
+                break
+        assert got_event
+
+        # Silence past timeout flips is_alive() back to False and drops emits.
+        time.sleep(0.3)
+        assert not client.is_alive()
+        assert client.degraded
+        encoded_before = client.stats.encoded
+        client.emit("t", {"dropped": True})
+        assert client.stats.encoded == encoded_before
+    finally:
+        client.stop()
+
+
+def test_emit_drops_before_serialization_while_not_alive() -> None:
+    server = _server()
+    client = TelemetryClient(server.getsockname(), "h", "c", heartbeat_timeout=5.0)
+    try:
+        assert not client.is_alive()
+        client.emit("t", {"skipped": object()})
+        assert client.stats.encoded == 0
+        assert client.stats.dropped == 1
+    finally:
+        server.close()
         client.stop()
 
 

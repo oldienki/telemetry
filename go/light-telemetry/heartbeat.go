@@ -23,10 +23,23 @@ type heartbeat struct {
 	SrvTS uint64 `json:"srv_ts"`
 }
 
+func (c *Client) sendSessionProbe() {
+	data, _, encErr := encode(Packet{
+		Topic:   sessionTopic,
+		ID:      c.cfg.HostID,
+		Class:   c.cfg.HostClass,
+		TS:      nowMicros(),
+		Payload: nil,
+	}, c.cfg.UseMsgpack)
+	if encErr == nil {
+		_, _ = c.conn.Write(data) // best-effort: never exits watch
+	}
+}
+
 // watch reads datagrams on the client's connected socket (recv is already
-// filtered to the server address by DialUDP) and flips the degraded flag
-// when heartbeats stop arriving. Exits when stop closes or the socket
-// errors — watching is best-effort.
+// filtered to the server address by DialUDP), tracks live reachability (alive),
+// and flips the degraded flag when heartbeats stop arriving. Exits when stop
+// closes or the socket errors — watching is best-effort.
 func (c *Client) watch() {
 	defer close(c.watcherDone)
 	timeout := c.cfg.HeartbeatTimeout
@@ -36,8 +49,11 @@ func (c *Client) watch() {
 	readTimeout := min(max(timeout/4, 20*time.Millisecond), 200*time.Millisecond)
 	var lastHB time.Time
 	seenHB := false
-	var lastProbe time.Time
-	probed := false
+	// Send an initial "_session" keepalive probe immediately so an already-
+	// running server can answer with heartbeats before the first window.
+	c.sendSessionProbe()
+	lastProbe := time.Now()
+	probed := true
 	buf := make([]byte, 2048)
 	for {
 		select {
@@ -56,24 +72,18 @@ func (c *Client) watch() {
 		} else if !isTimeout(err) {
 			return // real socket error → give up watching
 		}
-		// A client that never saw a heartbeat stays healthy — degradation is
-		// proof of loss, not absence.
+		// Degrade only after at least one heartbeat has been seen; alive
+		// remains false until the first valid heartbeat arrives.
 		stale := seenHB && time.Since(lastHB) > timeout
+		isAlive := seenHB && !stale
+		c.alive.Store(isAlive)
 		c.degraded.Store(stale)
-		// While degraded, send one "_session" keepalive probe per timeout
-		// window. The probe refreshes the server session so heartbeats —
-		// and normal emission — can resume on their own.
-		if stale {
+		// While unreachable (!isAlive), send one "_session" keepalive probe
+		// per timeout window so startup discovery and self-healing recovery
+		// happen automatically.
+		if !isAlive {
 			if !probed || time.Since(lastProbe) >= timeout {
-				if data, _, encErr := encode(Packet{
-					Topic:   sessionTopic,
-					ID:      c.cfg.HostID,
-					Class:   c.cfg.HostClass,
-					TS:      nowMicros(),
-					Payload: nil,
-				}, c.cfg.UseMsgpack); encErr == nil {
-					_, _ = c.conn.Write(data) // best-effort: never exits watch
-				}
+				c.sendSessionProbe()
 				lastProbe = time.Now()
 				probed = true
 			}

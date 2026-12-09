@@ -27,15 +27,18 @@ def main() -> int:
         return 2
     host, _, port = args[0].rpartition(":")
     client = TelemetryClient(
-        (host, int(port)), args[2], "e2e", heartbeat_timeout=0.3
+        (host, int(port)),
+        args[2],
+        "e2e",
+        heartbeat_timeout=0.3 if expect_degrade else None,
     ).start()
     try:
         if expect_degrade:
-            client.emit(args[1], {"probe": True})
-            # Fake server replies with a few heartbeats then goes silent;
-            # the 0.3 s liveness window lapses within this sleep.
+            # Startup `_session` probe wakes the fake heartbeat server;
+            # it replies with a few heartbeats then goes silent, so the
+            # 0.3 s liveness window lapses within this sleep.
             time.sleep(0.8)
-            ok = client.degraded
+            ok = client.degraded and not client.is_alive()
             print(f"degraded={str(ok).lower()}")
             return 0 if ok else 1
         client.emit(args[1], {"lang": "python"})

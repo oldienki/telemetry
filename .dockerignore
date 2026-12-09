@@ -12,3 +12,5 @@ project/
 *.md
 Dockerfile
 .dockerignore
+/skills
+

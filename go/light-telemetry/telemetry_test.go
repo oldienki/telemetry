@@ -262,11 +262,14 @@ func TestWatcherDegradeAndRecover(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
+	if c.IsAlive() {
+		t.Fatal("should not be alive before first heartbeat")
+	}
 
 	hb := []byte(`{"type":"hb","srv_ts":1}`)
 	clientAddr := c.LocalAddr()
 
-	// Heartbeats → healthy.
+	// Heartbeats → alive = true, degraded = false.
 	for i := 0; i < 4; i++ {
 		if _, err := server.WriteToUDP(hb, clientAddr); err != nil {
 			t.Fatalf("hb: %v", err)
@@ -274,14 +277,14 @@ func TestWatcherDegradeAndRecover(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	time.Sleep(80 * time.Millisecond)
-	if c.Degraded() {
-		t.Fatal("should be healthy with heartbeats")
+	if c.Degraded() || !c.IsAlive() {
+		t.Fatal("should be alive and healthy with heartbeats")
 	}
 
-	// Silence → degraded.
+	// Silence → degraded = true, alive = false.
 	time.Sleep(400 * time.Millisecond)
-	if !c.Degraded() {
-		t.Fatal("should be degraded after silence")
+	if !c.Degraded() || c.IsAlive() {
+		t.Fatal("should be degraded and not alive after silence")
 	}
 
 	// Resume → recover (assert inside the liveness window).
@@ -292,9 +295,20 @@ func TestWatcherDegradeAndRecover(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	time.Sleep(60 * time.Millisecond)
-	if c.Degraded() {
-		t.Fatal("should recover after heartbeat resumes")
+	if c.Degraded() || !c.IsAlive() {
+		t.Fatal("should recover and be alive after heartbeat resumes")
 	}
+}
+
+func drainSocket(server *net.UDPConn) {
+	buf := make([]byte, 2048)
+	_ = server.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	for {
+		if _, _, err := server.ReadFromUDP(buf); err != nil {
+			break
+		}
+	}
+	_ = server.SetReadDeadline(time.Time{})
 }
 
 // driveDegraded sends one heartbeat then stays silent until the client
@@ -305,6 +319,8 @@ func driveDegraded(t *testing.T, server *net.UDPConn, c *Client, timeout time.Du
 	if _, err := server.WriteToUDP(hb, c.LocalAddr()); err != nil {
 		t.Fatalf("hb: %v", err)
 	}
+	time.Sleep(40 * time.Millisecond)
+	drainSocket(server)
 	deadline := time.Now().Add(timeout * 6)
 	for !c.Degraded() {
 		if time.Now().After(deadline) {
@@ -357,13 +373,8 @@ func TestProbesAreRateLimitedToOnePerTimeout(t *testing.T) {
 
 	// Drain probes emitted while degrading, then count fresh probes over
 	// ~2.5 timeout windows → at most 3.
+	drainSocket(server)
 	buf := make([]byte, 2048)
-	_ = server.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
-	for {
-		if _, _, err := server.ReadFromUDP(buf); err != nil {
-			break
-		}
-	}
 	count := 0
 	end := time.Now().Add(380 * time.Millisecond)
 	for time.Now().Before(end) {
@@ -402,7 +413,7 @@ func TestHeartbeatReplyToProbeRecoversClient(t *testing.T) {
 		t.Fatalf("hb: %v", err)
 	}
 	deadline := time.Now().Add(time.Second)
-	for c.Degraded() {
+	for c.Degraded() || !c.IsAlive() {
 		if time.Now().After(deadline) {
 			t.Fatal("client never recovered")
 		}
@@ -430,6 +441,100 @@ func TestMsgpackProbeDecodes(t *testing.T) {
 	}
 	if v["topic"] != "_session" {
 		t.Fatalf("expected _session probe, got %v", v["topic"])
+	}
+}
+
+func TestClientIsAliveTracksServerHeartbeatsAndNoWatcherStaysAlive(t *testing.T) {
+	server := mustListen(t)
+	noWatcher := mustClient(t, server)
+	if !noWatcher.IsAlive() {
+		t.Fatal("no-watcher client must always be alive")
+	}
+
+	c := watchedClient(t, server, false)
+	if c.IsAlive() {
+		t.Fatal("watched client must start not alive")
+	}
+
+	// Watcher sends startup `_session` probe; reply with heartbeat.
+	buf := make([]byte, 2048)
+	_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, from, err := server.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("recv startup probe: %v", err)
+	}
+	var probe map[string]any
+	if err := json.Unmarshal(buf[:n], &probe); err != nil {
+		t.Fatalf("decode startup probe: %v", err)
+	}
+	if probe["topic"] != "_session" {
+		t.Fatalf("expected _session startup probe, got %v", probe["topic"])
+	}
+
+	if _, err := server.WriteToUDP([]byte(`{"type":"hb","srv_ts":1}`), from); err != nil {
+		t.Fatalf("hb: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for !c.IsAlive() {
+		if time.Now().After(deadline) {
+			t.Fatal("client never became alive")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Emits work while alive.
+	c.Emit("t", map[string]any{"ok": true})
+	deadline = time.Now().Add(time.Second)
+	gotEvent := false
+	for time.Now().Before(deadline) {
+		_ = server.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		n, _, err := server.ReadFromUDP(buf)
+		if err != nil {
+			continue
+		}
+		var v map[string]any
+		if json.Unmarshal(buf[:n], &v) == nil && v["topic"] == "t" {
+			gotEvent = true
+			break
+		}
+	}
+	if !gotEvent {
+		t.Fatal("event was not received while alive")
+	}
+
+	// Silence past timeout flips IsAlive() back to false and drops emits.
+	time.Sleep(300 * time.Millisecond)
+	if c.IsAlive() {
+		t.Fatal("client should not be alive after timeout")
+	}
+	if !c.Degraded() {
+		t.Fatal("client should be degraded after timeout")
+	}
+	encodedBefore := c.Stats().Encoded.Load()
+	c.Emit("t", map[string]any{"dropped": true})
+	if c.Stats().Encoded.Load() != encodedBefore {
+		t.Fatal("serializer must not run while not alive")
+	}
+}
+
+func TestEmitDropsBeforeSerializationWhileNotAlive(t *testing.T) {
+	server := mustListen(t)
+	c, err := NewClient(Config{
+		ServerAddr:       server.LocalAddr().String(),
+		HostID:           "h",
+		HostClass:        "c",
+		HeartbeatTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	if c.IsAlive() {
+		t.Fatal("expected not alive before heartbeat")
+	}
+	c.Emit("t", map[string]any{"skipped": 1})
+	if c.Stats().Encoded.Load() != 0 || c.Stats().Dropped.Load() != 1 {
+		t.Fatalf("unexpected stats: %+v", c.Stats())
 	}
 }
 

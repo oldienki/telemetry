@@ -65,6 +65,9 @@ class TelemetryClient:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.bind(("0.0.0.0", 0))
         self._degraded = threading.Event()
+        self._alive = threading.Event()
+        if heartbeat_timeout is None:
+            self._alive.set()
         self._watcher = _Watcher()
         self.stats = ClientStats()
 
@@ -138,6 +141,16 @@ class TelemetryClient:
         """Whether the server is currently considered unreachable."""
         return self._degraded.is_set()
 
+    def is_alive(self) -> bool:
+        """Whether the telemetry server is currently known to be reachable.
+
+        When ``heartbeat_timeout`` is set, starts ``False`` until a server
+        heartbeat arrives, remains ``True`` while heartbeats stay within
+        ``heartbeat_timeout``, and flips to ``False`` on timeout. When
+        ``heartbeat_timeout`` is ``None``, always returns ``True``.
+        """
+        return self._alive.is_set()
+
     @property
     def local_addr(self) -> tuple[str, int]:
         """Local socket address."""
@@ -147,8 +160,8 @@ class TelemetryClient:
     # -- emission -------------------------------------------------------
 
     def emit(self, topic: str, payload: dict[str, Any] | None = None) -> None:
-        """Emit one event. Drops silently when degraded; never raises."""
-        if self.degraded:
+        """Emit one event. Drops silently when degraded or unreachable; never raises."""
+        if self.degraded or not self.is_alive():
             self.stats.dropped += 1
             return
         packet = {
@@ -170,13 +183,30 @@ class TelemetryClient:
 
     # -- heartbeat watcher -----------------------------------------------
 
+    def _send_session_probe(self) -> None:
+        probe = {
+            "topic": "_session",
+            "id": self._host_id,
+            "class": self._host_class,
+            "ts": now_micros(),
+            "payload": None,
+        }
+        try:
+            data_probe, _ = encode(probe, self._use_msgpack)
+            self._sock.sendto(data_probe, self._server_addr)
+        except OSError:
+            pass  # best-effort: probing never kills the watcher
+
     def _watch(self) -> None:
         assert self._heartbeat_timeout is not None
         timeout = self._heartbeat_timeout
         read_timeout = min(max(timeout / 4.0, 0.02), 0.2)
         self._sock.settimeout(read_timeout)
         last_hb: float | None = None
-        last_probe: float | None = None
+        # Send an initial `_session` keepalive probe immediately so an already-
+        # running server can answer with heartbeats before the first window.
+        self._send_session_probe()
+        last_probe: float | None = time.monotonic()
         while not self._watcher.stop.is_set():
             try:
                 data, addr = self._sock.recvfrom(2048)
@@ -192,28 +222,29 @@ class TelemetryClient:
                         last_hb = time.monotonic()
                 except (ValueError, UnicodeDecodeError):
                     pass
-            stale = (
-                (time.monotonic() - last_hb) > timeout if last_hb is not None else False
-            )
+            # Degrade only after at least one heartbeat has been seen; `alive`
+            # remains `False` until the first valid heartbeat arrives.
+            if last_hb is not None:
+                expired = (time.monotonic() - last_hb) > timeout
+                is_alive = not expired
+                stale = expired
+            else:
+                is_alive = False
+                stale = False
+            if is_alive:
+                self._alive.set()
+            else:
+                self._alive.clear()
             if stale:
                 self._degraded.set()
-                # While degraded, send one `_session` keepalive probe per
-                # `timeout` window. The probe refreshes the server session
-                # so heartbeats — and normal emission — can resume.
-                if last_probe is None or (time.monotonic() - last_probe) >= timeout:
-                    probe = {
-                        "topic": "_session",
-                        "id": self._host_id,
-                        "class": self._host_class,
-                        "ts": now_micros(),
-                        "payload": None,
-                    }
-                    try:
-                        data_probe, _ = encode(probe, self._use_msgpack)
-                        self._sock.sendto(data_probe, self._server_addr)
-                    except OSError:
-                        pass  # best-effort: probing never kills the watcher
-                    last_probe = time.monotonic()
             else:
                 self._degraded.clear()
+            # While unreachable (`not is_alive`), send one `_session` keepalive
+            # probe per `timeout` window so startup discovery and self-healing
+            # recovery happen automatically.
+            if not is_alive:
+                if last_probe is None or (time.monotonic() - last_probe) >= timeout:
+                    self._send_session_probe()
+                    last_probe = time.monotonic()
+            else:
                 last_probe = None

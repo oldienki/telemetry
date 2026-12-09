@@ -45,6 +45,7 @@ type Client struct {
 	conn           *net.UDPConn
 	cfg            Config
 	degraded       atomic.Bool
+	alive          atomic.Bool
 	stats          ClientStats
 	stop           chan struct{}
 	watcherDone    chan struct{}
@@ -71,6 +72,7 @@ func NewClient(cfg Config) (*Client, error) {
 		cfg:  cfg,
 		stop: make(chan struct{}),
 	}
+	c.alive.Store(cfg.HeartbeatTimeout <= 0)
 	if cfg.HeartbeatTimeout > 0 {
 		c.watcherDone = make(chan struct{})
 		c.watcherStarted = true
@@ -121,6 +123,13 @@ func (c *Client) Close() error {
 // Degraded reports whether the server is currently unreachable.
 func (c *Client) Degraded() bool { return c.degraded.Load() }
 
+// IsAlive reports whether the telemetry server is currently known to be reachable.
+//
+// When HeartbeatTimeout > 0, starts false until a server heartbeat arrives,
+// remains true while heartbeats stay within HeartbeatTimeout, and flips to
+// false on timeout. When HeartbeatTimeout <= 0, always returns true.
+func (c *Client) IsAlive() bool { return c.alive.Load() }
+
 // Stats returns the client counters.
 func (c *Client) Stats() *ClientStats { return &c.stats }
 
@@ -130,10 +139,11 @@ func (c *Client) LocalAddr() *net.UDPAddr {
 	return addr
 }
 
-// Emit sends one event. Drops silently when degraded; never retries and
-// never reports errors upward — callers must not pay for telemetry failures.
+// Emit sends one event. Drops silently when degraded or unreachable; never
+// retries and never reports errors upward — callers must not pay for telemetry
+// failures.
 func (c *Client) Emit(topic string, payload any) {
-	if c.Degraded() {
+	if c.Degraded() || !c.IsAlive() {
 		c.stats.Dropped.Add(1)
 		return
 	}
