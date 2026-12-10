@@ -1,18 +1,26 @@
-"""CLI parser and entrypoint for the LightTelemetry Python server."""
+"""CLI parser and runtime server entrypoint for LightTelemetry Python server."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
+import logging
+import os
+import signal
 import sys
 from pathlib import Path
 
 from .config import (
     ConfigError,
+    Settings,
     SocketAddress,
     parse_socket_addr,
     parse_storage_kind,
     resolve,
 )
+
+log = logging.getLogger("light_telemetry.server")
 
 
 def _nonneg_int_arg(value: str) -> int:
@@ -109,15 +117,145 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+async def _serve(settings: Settings) -> None:
+    from aiohttp import web
+
+    from . import ingest, metrics, retention
+    from .api import AppState
+    from .api.app import create_app
+    from .api.wait import WaitDispatcher
+    from .bus import EventBus
+    from .session import SessionRegistry
+    from .storage import StorageEngine, spawn_pipeline
+    from .storage.memory import MemoryEngine
+    from .storage.sqlite import SqliteEngine
+
+    if settings.config_file is not None:
+        log.info("loaded config file path=%s", settings.config_file)
+
+    workers = (
+        settings.udp_workers
+        if settings.udp_workers is not None
+        else (os.cpu_count() or 4)
+    )
+    sessions = SessionRegistry()
+    bus = EventBus()
+
+    engine: StorageEngine
+    if settings.storage == "memory":
+        engine = MemoryEngine(settings.memory_capacity)
+    else:
+        db_url = (
+            settings.db_url if settings.db_url is not None else "sqlite:telemetry.db"
+        )
+        engine = await SqliteEngine.connect(db_url)
+
+    background_tasks: list[asyncio.Task[None]] = []
+    pipeline_task = spawn_pipeline(bus, engine)
+    background_tasks.append(pipeline_task)
+
+    if settings.retention_ttl_ms > 0:
+        background_tasks.append(retention.spawn(engine, settings.retention_ttl_ms))
+
+    dispatch = WaitDispatcher.spawn(bus)
+    state = AppState(storage=engine, dispatch=dispatch, bus=bus)
+
+    ing = await ingest.spawn(
+        (settings.udp_bind.host, settings.udp_bind.port),
+        workers,
+        sessions,
+        bus,
+    )
+    log.info(
+        "udp ingest listening addr=%s workers=%d", ing.local_addr, len(ing.sockets)
+    )
+
+    hb_task = asyncio.create_task(
+        ingest.heartbeat_loop(
+            ing.transports[0], sessions, settings.heartbeat_ms / 1000.0
+        ),
+        name="heartbeat-loop",
+    )
+    sweeper_period_s = max(settings.session_ttl_ms / 2.0, 250.0) / 1000.0
+    sweeper_task = asyncio.create_task(
+        ingest.sweeper_loop(
+            sessions,
+            settings.session_ttl_ms / 1000.0,
+            sweeper_period_s,
+        ),
+        name="sweeper-loop",
+    )
+
+    async def stats_loop() -> None:
+        while True:
+            await asyncio.sleep(30.0)
+            log.info(
+                "stats sessions=%d dropped=%d decode_errors=%d",
+                len(sessions),
+                metrics.dropped_packets_total(),
+                metrics.decode_errors_total(),
+            )
+
+    stats_task = asyncio.create_task(stats_loop(), name="stats-loop")
+    background_tasks.extend([hb_task, sweeper_task, stats_task])
+
+    app = create_app(state)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, settings.http_bind.host, settings.http_bind.port)
+    await site.start()
+    log.info("http api listening addr=%s", settings.http_bind)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop_event.set)
+
+    try:
+        await stop_event.wait()
+    finally:
+        log.info("shutting down")
+        for task in background_tasks:
+            task.cancel()
+        await asyncio.gather(*background_tasks, return_exceptions=True)
+        await dispatch.close()
+        await ing.close()
+        await runner.cleanup()
+        bus.close()
+        await engine.close()
+
+
+def _configure_logging() -> None:
+    level_name = os.environ.get("LIGHT_TELEMETRY_LOG", "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse CLI args, resolve configuration, and run the server."""
     args = build_parser().parse_args(argv)
     try:
-        _settings = resolve(args)
+        settings = resolve(args)
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    # Full asyncio runtime wiring is completed in Task 5.
-    print("error: server runtime not yet initialized", file=sys.stderr)
-    return 1
+    _configure_logging()
+    try:
+        asyncio.run(_serve(settings))
+    except ImportError as exc:
+        print(
+            f"error: missing server dependency ({exc}); install with `pip install light-telemetry[server]`",
+            file=sys.stderr,
+        )
+        return 1
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    return 0
