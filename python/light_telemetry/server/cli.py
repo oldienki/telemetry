@@ -10,11 +10,13 @@ import os
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 from .config import (
     ConfigError,
     Settings,
     SocketAddress,
+    parse_http_backend,
     parse_socket_addr,
     parse_storage_kind,
     resolve,
@@ -43,6 +45,13 @@ def _socket_addr_arg(value: str) -> SocketAddress:
 def _storage_arg(value: str) -> str:
     try:
         return parse_storage_kind(value)
+    except ConfigError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _http_backend_arg(value: str) -> str:
+    try:
+        return parse_http_backend(value)
     except ConfigError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
@@ -90,6 +99,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Address the HTTP API binds (default: 0.0.0.0:8080).",
     )
     parser.add_argument(
+        "--http-backend",
+        type=_http_backend_arg,
+        metavar="{auto,aiohttp,stdlib}",
+        default=None,
+        help="HTTP server backend: auto, aiohttp, or stdlib (default: auto).",
+    )
+    parser.add_argument(
         "--storage",
         type=_storage_arg,
         metavar="{memory,sqlite}",
@@ -118,17 +134,31 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _serve(settings: Settings) -> None:
-    from aiohttp import web
-
     from . import ingest, metrics, retention
     from .api import AppState
-    from .api.app import create_app
-    from .api.wait import WaitDispatcher
+    from .api.stdlib_http import StdlibHttpServer
+    from .api.wait_core import WaitDispatcher
     from .bus import EventBus
     from .session import SessionRegistry
     from .storage import StorageEngine, spawn_pipeline
     from .storage.memory import MemoryEngine
-    from .storage.sqlite import SqliteEngine
+
+    use_stdlib = settings.http_backend == "stdlib"
+    web_mod: Any = None
+    create_app_fn: Any = None
+    if not use_stdlib:
+        try:
+            from aiohttp import web as _web
+
+            from .api.app import create_app as _create_app
+
+            web_mod = _web
+            create_app_fn = _create_app
+        except ImportError:
+            if settings.http_backend == "aiohttp":
+                raise
+            log.warning("aiohttp not available; falling back to stdlib HTTP backend")
+            use_stdlib = True
 
     if settings.config_file is not None:
         log.info("loaded config file path=%s", settings.config_file)
@@ -145,6 +175,8 @@ async def _serve(settings: Settings) -> None:
     if settings.storage == "memory":
         engine = MemoryEngine(settings.memory_capacity)
     else:
+        from .storage.sqlite import SqliteEngine
+
         db_url = (
             settings.db_url if settings.db_url is not None else "sqlite:telemetry.db"
         )
@@ -158,7 +190,13 @@ async def _serve(settings: Settings) -> None:
         background_tasks.append(retention.spawn(engine, settings.retention_ttl_ms))
 
     dispatch = WaitDispatcher.spawn(bus)
-    state = AppState(storage=engine, dispatch=dispatch, bus=bus)
+    state = AppState(
+        storage=engine,
+        dispatch=dispatch,
+        bus=bus,
+        sessions=sessions,
+        storage_kind=settings.storage,
+    )
 
     ing = await ingest.spawn(
         (settings.udp_bind.host, settings.udp_bind.port),
@@ -199,12 +237,20 @@ async def _serve(settings: Settings) -> None:
     stats_task = asyncio.create_task(stats_loop(), name="stats-loop")
     background_tasks.extend([hb_task, sweeper_task, stats_task])
 
-    app = create_app(state)
-    runner = web.AppRunner(app, access_log=None)
-    await runner.setup()
-    site = web.TCPSite(runner, settings.http_bind.host, settings.http_bind.port)
-    await site.start()
-    log.info("http api listening addr=%s", settings.http_bind)
+    runner: Any = None
+    stdlib_srv: StdlibHttpServer | None = None
+    if use_stdlib:
+        stdlib_srv = await StdlibHttpServer.start(
+            settings.http_bind.host, settings.http_bind.port, state
+        )
+        log.info("http api listening addr=%s backend=stdlib", settings.http_bind)
+    else:
+        app = create_app_fn(state)
+        runner = web_mod.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web_mod.TCPSite(runner, settings.http_bind.host, settings.http_bind.port)
+        await site.start()
+        log.info("http api listening addr=%s backend=aiohttp", settings.http_bind)
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -221,7 +267,10 @@ async def _serve(settings: Settings) -> None:
         await asyncio.gather(*background_tasks, return_exceptions=True)
         await dispatch.close()
         await ing.close()
-        await runner.cleanup()
+        if stdlib_srv is not None:
+            await stdlib_srv.close()
+        if runner is not None:
+            await runner.cleanup()
         bus.close()
         await engine.close()
 

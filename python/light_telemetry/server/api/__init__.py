@@ -9,7 +9,9 @@ from ..bus import EventBus
 from ..storage import StorageEngine
 
 if TYPE_CHECKING:
-    from .wait import WaitDispatcher
+    from ..config import StorageKind
+    from ..session import SessionRegistry
+    from .wait_core import WaitDispatcher
 
 
 @dataclass(slots=True)
@@ -19,3 +21,5 @@ class AppState:
     storage: StorageEngine
     dispatch: WaitDispatcher
     bus: EventBus
+    sessions: SessionRegistry | None = None
+    storage_kind: StorageKind = "memory"

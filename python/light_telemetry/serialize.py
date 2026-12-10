@@ -6,8 +6,6 @@ import json
 import time
 from typing import Any, cast
 
-import msgpack
-
 #: Maximum wire size before the payload is replaced by a truncation marker.
 MTU_SAFE = 1432
 
@@ -19,6 +17,8 @@ def now_micros() -> int:
 
 def _dumps(packet: dict[str, Any], use_msgpack: bool) -> bytes:
     if use_msgpack:
+        import msgpack
+
         packed = msgpack.packb(packet, default=repr)
         return cast(bytes, packed)
     return json.dumps(packet, separators=(",", ":"), default=str).encode()

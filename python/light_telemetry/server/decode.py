@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import msgpack
-
 from .event import TelemetryEvent
 
 MAX_DATAGRAM = 65_507
@@ -24,6 +22,10 @@ def _parse_json(datagram: bytes) -> Any:
 
 
 def _parse_msgpack(datagram: bytes) -> Any:
+    try:
+        import msgpack
+    except ImportError as exc:
+        raise DecodeError("msgpack package not installed") from exc
     try:
         return msgpack.unpackb(datagram, raw=False, strict_map_key=False)
     except Exception as exc:

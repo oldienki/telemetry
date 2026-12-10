@@ -20,6 +20,7 @@ DEFAULT_SESSION_TTL_MS = 5000
 DEFAULT_STORAGE: Literal["memory", "sqlite"] = "memory"
 DEFAULT_MEMORY_CAPACITY = 100_000
 DEFAULT_RETENTION_TTL_MS = 0
+DEFAULT_HTTP_BACKEND: Literal["auto", "aiohttp", "stdlib"] = "auto"
 
 ALLOWED_KEYS: frozenset[str] = frozenset(
     {
@@ -32,10 +33,12 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "memory_capacity",
         "retention_ttl_ms",
         "db_url",
+        "http_backend",
     }
 )
 
 StorageKind = Literal["memory", "sqlite"]
+HttpBackend = Literal["auto", "aiohttp", "stdlib"]
 
 
 class ConfigError(ValueError):
@@ -68,6 +71,7 @@ class FileConfig:
     memory_capacity: int | None = None
     retention_ttl_ms: int | None = None
     db_url: str | None = None
+    http_backend: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +87,7 @@ class Settings:
     memory_capacity: int
     retention_ttl_ms: int
     db_url: str | None
+    http_backend: HttpBackend = DEFAULT_HTTP_BACKEND
     config_file: Path | None = None
 
 
@@ -138,6 +143,20 @@ def parse_storage_kind(value: str) -> StorageKind:
     )
 
 
+def parse_http_backend(value: str) -> HttpBackend:
+    """Validate HTTP server backend name."""
+    normalized = value.strip().lower()
+    if normalized == "auto":
+        return "auto"
+    if normalized == "aiohttp":
+        return "aiohttp"
+    if normalized == "stdlib":
+        return "stdlib"
+    raise ConfigError(
+        f"invalid `http_backend` value {value!r}: expected 'auto', 'aiohttp', or 'stdlib'"
+    )
+
+
 def default_paths() -> list[Path]:
     """Return default config search paths in priority order."""
     paths = [Path(ETC_PATH)]
@@ -189,6 +208,7 @@ def parse_toml(text: str, source: Path) -> FileConfig:
         memory_capacity=_expect_nonneg_int(raw, "memory_capacity"),
         retention_ttl_ms=_expect_nonneg_int(raw, "retention_ttl_ms"),
         db_url=_expect_str(raw, "db_url"),
+        http_backend=_expect_str(raw, "http_backend"),
     )
 
 
@@ -224,6 +244,15 @@ def merge(
         storage = parse_storage_kind(file_cfg.storage)
     else:
         storage = DEFAULT_STORAGE
+
+    cli_backend = getattr(args, "http_backend", None)
+    http_backend: HttpBackend
+    if isinstance(cli_backend, str):
+        http_backend = parse_http_backend(cli_backend)
+    elif file_cfg.http_backend is not None:
+        http_backend = parse_http_backend(file_cfg.http_backend)
+    else:
+        http_backend = DEFAULT_HTTP_BACKEND
 
     cli_udp = getattr(args, "udp_bind", None)
     udp_bind = (
@@ -299,6 +328,7 @@ def merge(
         memory_capacity=memory_capacity,
         retention_ttl_ms=retention_ttl_ms,
         db_url=db_url,
+        http_backend=http_backend,
         config_file=source,
     )
 
