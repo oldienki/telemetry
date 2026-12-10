@@ -935,10 +935,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "light-telemetry-client"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17100eac6a92321cdfe5bfebde27321c3346d17d585cf69b60025672264e1c2e"
+dependencies = [
+ "rmp-serde",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "light-telemetry-tracing"
 version = "0.1.3"
 dependencies = [
- "light-telemetry-client",
+ "light-telemetry-client 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde_json",
  "tracing",
  "tracing-subscriber",
