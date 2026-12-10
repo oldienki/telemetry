@@ -40,7 +40,7 @@ classDiagram
 ## 2. Component Architecture
 
 The repository contains three primary layers:
-1. `crates/server`: The ingest daemon, broadcast event bus, storage backends, and HTTP/WS API.
+1. `crates/server` and `python/light_telemetry/server/`: The ingest daemons, broadcast event bus, storage backends, and HTTP/WS API (`python/light-telemetry.sh` launches the Python server on POSIX `/bin/sh` / OpenWrt 24.10 with `memory` and `sqlite` storage).
 2. `crates/client`, `python/`, `go/`: Client libraries and logging facade adapters.
 3. `spec/`: Golden wire vectors and JSON schemas defining the cross-language wire contract.
 
@@ -181,5 +181,4 @@ sequenceDiagram
 
 ## 7. Architectural Debt & Bottlenecks
 
-- **Heartbeat Deadlock in Degraded Mode**: When a client enters degraded mode, it drops all emissions. If the server session TTL expires, the server drops the client from the active registry. The client never transmits another datagram, preventing session re-registration and locking the client in degraded mode permanently (`crates/client/src/lib.rs:170`, `python/light_telemetry/client.py:151`, `go/light-telemetry/telemetry.go:136`).
 - **Parallel Global Metric Collision**: Unit tests that assert on global atomic metrics race when cargo tests run concurrently (`crates/server/src/ingest.rs:188`).

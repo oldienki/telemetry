@@ -47,6 +47,10 @@ lint:
 test-e2e *ARGS:
     python3 tests/e2e/run_e2e.py {{ARGS}}
 
+# End-to-end against the Python server launcher.
+test-e2e-py *ARGS:
+    python3 tests/e2e/run_e2e.py --server python {{ARGS}}
+
 # Run the server with defaults (memory engine).
 run:
     cargo run -p light-telemetry -- --storage memory
@@ -54,6 +58,14 @@ run:
 # Run the server against SQLite.
 run-sqlite db="sqlite:telemetry.db":
     cargo run -p light-telemetry -- --storage sqlite --db-url {{db}}
+
+# Run the Python server with defaults (memory engine).
+run-py:
+    /bin/sh python/light-telemetry.sh --storage memory
+
+# Run the Python server against SQLite.
+run-py-sqlite db="sqlite:telemetry.db":
+    /bin/sh python/light-telemetry.sh --storage sqlite --db-url {{db}}
 
 # Bump the unified version (patch|minor|major|X.Y.Z) across all manifests.
 bump-version part="patch" *ARGS="":

@@ -26,5 +26,8 @@ jobs:
       - name: build server
         run: cargo build -p light-telemetry
 
-      - name: run e2e harness
-        run: python3 tests/e2e/run_e2e.py
+      - name: run e2e harness (rust server)
+        run: python3 tests/e2e/run_e2e.py --server rust
+
+      - name: run e2e harness (python server)
+        run: python3 tests/e2e/run_e2e.py --server python

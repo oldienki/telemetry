@@ -166,3 +166,24 @@ def test_storage_pipeline_and_retention_reaper() -> None:
         assert hits[0].topic == "fresh"
 
     asyncio.run(scenario())
+
+
+def test_bundled_migration_matches_rust_migration_sql() -> None:
+    rust_sql = (
+        Path(__file__).resolve().parents[2]
+        / "crates"
+        / "server"
+        / "migrations"
+        / "0001_events.sql"
+    )
+    py_sql = (
+        Path(__file__).resolve().parents[1]
+        / "light_telemetry"
+        / "server"
+        / "storage"
+        / "migrations"
+        / "0001_events.sql"
+    )
+    if not rust_sql.is_file():
+        pytest.skip("Rust workspace migrations directory not present")
+    assert py_sql.read_text(encoding="utf-8") == rust_sql.read_text(encoding="utf-8")

@@ -65,9 +65,12 @@ def http_json(url: str, body: dict | None = None, timeout: float = 8.0) -> tuple
 def wait_ready(http: str, deadline: float = 10.0) -> bool:
     end = time.time() + deadline
     while time.time() < end:
-        status, _ = http_json(f"{http}/api/v1/time", timeout=1.0)
-        if status == 200:
-            return True
+        try:
+            status, _ = http_json(f"{http}/api/v1/time", timeout=1.0)
+            if status == 200:
+                return True
+        except (urllib.error.URLError, OSError):
+            pass
         time.sleep(0.1)
     return False
 
@@ -179,18 +182,30 @@ def check_degrade() -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--server",
+        choices=["rust", "python"],
+        default="rust",
+        help="server implementation to launch (default: rust)",
+    )
     ap.add_argument("--only", help="comma-separated emitters: rust,python,go")
     ap.add_argument("--skip-degrade", action="store_true")
     ap.add_argument("--keep", action="store_true", help="leave the server running")
     args = ap.parse_args()
     kinds = args.only.split(",") if args.only else ["rust", "python", "go"]
 
-    print("== build server ==")
-    rc, out = run(["cargo", "build", "-q", "-p", "light-telemetry"])
-    if rc != 0 or not SERVER_BIN.exists():
-        print(out)
-        return 2
-    print(f"  {SERVER_BIN}")
+    if args.server == "rust":
+        print("== build server ==")
+        rc, out = run(["cargo", "build", "-q", "-p", "light-telemetry"])
+        if rc != 0 or not SERVER_BIN.exists():
+            print(out)
+            return 2
+        print(f"  {SERVER_BIN}")
+        server_prefix = [str(SERVER_BIN)]
+    else:
+        launcher = ROOT / "python" / "light-telemetry.sh"
+        print(f"== use python server ({launcher}) ==")
+        server_prefix = ["/bin/sh", str(launcher)]
 
     if "go" in kinds:
         # Warm the module/build cache so `go run` doesn't spend the wait
@@ -206,7 +221,7 @@ def main() -> int:
     print(f"== start server (udp={udp_addr} http={http}) ==")
     server = subprocess.Popen(
         [
-            str(SERVER_BIN),
+            *server_prefix,
             "--udp-bind", udp_addr,
             "--http-bind", f"127.0.0.1:{http_port}",
             "--storage", "memory",

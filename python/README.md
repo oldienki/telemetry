@@ -69,7 +69,34 @@ log.info("device under test ready", extra={"fw": "1.4.2"})
 
 ## Server
 
-Events land in the [`light-telemetry`](https://github.com/oldienki/telemetry) daemon, which exposes REST queries, a wait-subscription API, a WebSocket stream, and a Grafana-compatible JSON adapter. Storage backends: in-memory, SQLite, PostgreSQL.
+Install the optional `server` extra to run the collector daemon in Python:
+
+```bash
+pip install "light-telemetry[server]"
+```
+
+Run the server using `light-telemetry` or the POSIX launcher `light-telemetry.sh`:
+
+```bash
+./light-telemetry.sh --storage memory
+./light-telemetry.sh --storage sqlite --db-url sqlite:telemetry.db
+./light-telemetry.sh --config /etc/telemetry.toml
+```
+
+The Python server supports `memory` and `sqlite` storage backends only (`--storage postgres` exits with an error). CLI flags match the Rust daemon (`--config`, `--udp-bind`, `--udp-workers`, `--heartbeat-ms`, `--session-ttl-ms`, `--http-bind`, `--storage`, `--memory-capacity`, `--retention-ttl-ms`, `--db-url`).
+
+### OpenWrt 24.10
+
+OpenWrt 24.10 ships the server runtime packages in `opkg` and uses BusyBox `/bin/sh`:
+
+```sh
+opkg update
+opkg install python3 python3-aiohttp python3-msgpack python3-sqlite3
+pip install --no-deps light-telemetry
+light-telemetry.sh --config /etc/telemetry.toml
+```
+
+Events land in the [`light-telemetry`](https://github.com/oldienki/telemetry) daemon, which exposes REST queries, a wait-subscription API, a WebSocket stream, and a Grafana-compatible JSON adapter.
 
 ## Links
 
